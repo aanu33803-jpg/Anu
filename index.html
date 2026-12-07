@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ChatWeb</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; background: #ece5dd; }
+  .card { max-width: 360px; margin: 40px auto; background: #fff; padding: 20px; border-radius: 12px; }
+  input, button { width: 100%; padding: 12px; margin: 6px 0; box-sizing: border-box; font-size: 16px; }
+  button { background: #128c7e; color: #fff; border: 0; border-radius: 8px; }
+  #googleBtn { background: #4285f4; }
+  #toggle { color: #128c7e; text-align: center; cursor: pointer; }
+  #msg, #setupMsg { color: #c0392b; }
+  .hidden { display: none; }
+  header { background: #128c7e; color: #fff; padding: 12px; display: flex; justify-content: space-between; }
+</style>
+</head>
+<body>
+
+<div id="auth" class="card hidden">
+  <h2 id="authTitle">Log in</h2>
+  <input id="email" type="email" placeholder="Email">
+  <input id="password" type="password" placeholder="Password (min 6 characters)">
+  <input id="userId" class="hidden" placeholder="Choose a user ID">
+  <button id="authBtn">Log in</button>
+  <button id="googleBtn">Continue with Google</button>
+  <p id="toggle">New here? Sign up</p>
+  <p id="msg"></p>
+</div>
+
+<div id="setup" class="card hidden">
+  <h2>Choose your user ID</h2>
+  <p>Other people will only see this ID, never your email.</p>
+  <input id="setupId" placeholder="User ID">
+  <button id="setupBtn">Continue</button>
+  <button id="logout3">Log out</button>
+  <p id="setupMsg"></p>
+</div>
+
+<div id="pending" class="card hidden">
+  <h2>Waiting for approval</h2>
+  <p>An admin must approve your account before you can chat.</p>
+  <button id="logout1">Log out</button>
+</div>
+
+<div id="app" class="hidden">
+  <header><span id="me"></span><button id="logout2" style="width:auto">Log out</button></header>
+  <p style="padding:16px">Chat area comes in part 2.</p>
+</div>
+
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+import { getAuth, createUserWithEmailAndPassword, signInWithEmailAndPassword, onAuthStateChanged, signOut, GoogleAuthProvider, signInWithPopup }
+  from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+import { getFirestore, doc, onSnapshot, runTransaction, serverTimestamp }
+  from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+
+// ===== PUT YOUR FIREBASE VALUES HERE (keep the quote marks) =====
+const firebaseConfig = {
+  apiKey: "PASTE_HERE",
+  authDomain: "PASTE_HERE",
+  projectId: "PASTE_HERE",
+  storageBucket: "PASTE_HERE",
+  messagingSenderId: "PASTE_HERE",
+  appId: "PASTE_HERE"
+};
+// ================================================================
+
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+
+const $ = (id) => document.getElementById(id);
+let signupMode = false;
+let unsubUser = null;
+let currentUid = null;
+
+function show(name) {
+  ["auth", "setup", "pending", "app"].forEach((id) => $(id).classList.toggle("hidden", id !== name));
+}
+
+async function createProfile(uid, userId) {
+  await runTransaction(db, async (tx) => {
+    const idRef = doc(db, "userIds", userId);
+    const cfgRef = doc(db, "meta", "config");
+    const idSnap = await tx.get(idRef);
+    const cfgSnap = await tx.get(cfgRef);
+    if (idSnap.exists()) throw new Error("That user ID is taken.");
+    const firstUser = !cfgSnap.exists();
+    tx.set(idRef, { uid: uid });
+    if (firstUser) tx.set(cfgRef, { adminUid: uid });
+    tx.set(doc(db, "users", uid), {
+      userId: userId,
+      approved: firstUser,
+      isAdmin: firstUser,
+      createdAt: serverTimestamp()
+    });
+  });
+}
+
+$("toggle").onclick = () => {
+  signupMode = !signupMode;
+  $("authTitle").textContent = signupMode ? "Sign up" : "Log in";
+  $("authBtn").textContent = signupMode ? "Create account" : "Log in";
+  $("userId").classList.toggle("hidden", !signupMode);
+  $("toggle").textContent = signupMode ? "Have an account? Log in" : "New here? Sign up";
+  $("msg").textContent = "";
+};
+
+$("authBtn").onclick = async () => {
+  const email = $("email").value.trim();
+  const password = $("password").value;
+  const userId = $("userId").value.trim().toLowerCase();
+  $("msg").textContent = "";
+  try {
+    if (!signupMode) {
+      await signInWithEmailAndPassword(auth, email, password);
+      return;
+    }
+    if (!/^[a-z0-9_]{3,20}$/.test(userId)) {
+      $("msg").textContent = "User ID: 3-20 letters, numbers or underscore.";
+      return;
+    }
+    const cred = await createUserWithEmailAndPassword(auth, email, password);
+    try {
+      await createProfile(cred.user.uid, userId);
+    } catch (e) {
+      await cred.user.delete();
+      throw e;
+    }
+  } catch (e) {
+    $("msg").textContent = e.message;
+  }
+};
+
+// ----- Google sign-in -----
+$("googleBtn").onclick = async () => {
+  $("msg").textContent = "";
+  try {
+    await signInWithPopup(auth, new GoogleAuthProvider());
+  } catch (e) {
+    $("msg").textContent = "Google sign-in failed: " + e.code;
+  }
+};
+
+// New Google users pick a user ID here
+$("setupBtn").onclick = async () => {
+  const v = $("setupId").value.trim().toLowerCase();
+  $("setupMsg").textContent = "";
+  if (!/^[a-z0-9_]{3,20}$/.test(v)) {
+    $("setupMsg").textContent = "User ID: 3-20 letters, numbers or underscore.";
+    return;
+  }
+  try {
+    await createProfile(currentUid, v);
+  } catch (e) {
+    $("setupMsg").textContent = e.message;
+  }
+};
+
+onAuthStateChanged(auth, (user) => {
+  if (unsubUser) { unsubUser(); unsubUser = null; }
+  if (!user) { currentUid = null; show("auth"); return; }
+  currentUid = user.uid;
+  unsubUser = onSnapshot(doc(db, "users", user.uid), (snap) => {
+    const d = snap.data();
+    if (!snap.exists()) {
+      show("setup");
+    } else if (d.approved) {
+      $("me").textContent = "@" + d.userId + (d.isAdmin ? " (admin)" : "");
+      show("app");
+    } else {
+      show("pending");
+    }
+  });
+});
+
+$("logout1").onclick = () => signOut(auth);
+$("logout2").onclick = () => signOut(auth);
+$("logout3").onclick = () => signOut(auth);
+</script>
+</body>
+</html>
