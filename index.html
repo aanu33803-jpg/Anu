@@ -68,3 +68,192 @@ body{background:#111b21;color:#e9edef;height:100vh;overflow:hidden}
     <div id="bar"><input id="txt" placeholder="Type a message"><button class="btn" id="sendBtn">Send</button></div>
   </div>
 </div>
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
+import { getFirestore, collection, doc, setDoc, getDoc, addDoc, query, where, orderBy, onSnapshot, serverTimestamp, updateDoc, arrayUnion, getDocs } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+
+const firebaseConfig = {
+  apiKey: "YOUR_API_KEY",
+  authDomain: "YOUR_PROJECT.firebaseapp.com",
+  projectId: "YOUR_PROJECT_ID",
+  storageBucket: "YOUR_PROJECT.appspot.com",
+  messagingSenderId: "YOUR_SENDER_ID",
+  appId: "YOUR_APP_ID"
+};
+const GEMINI_API_KEY = "YOUR_GEMINI_KEY";
+const BOT_ID = "gemini-bot";
+const BOT_NAME = "Gemini Bot";
+
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const $ = (id) => document.getElementById(id);
+
+let me = null;
+let currentChat = null;
+let unsubMsgs = null;
+let unsubChats = null;
+
+// ---------- Google sign-in ----------
+$("googleBtn").onclick = async () => {
+  try {
+    await signInWithPopup(auth, new GoogleAuthProvider());
+  } catch (e) {
+    $("err").textContent = "Sign-in failed: " + e.message;
+  }
+};
+$("outBtn").onclick = () => signOut(auth);
+
+onAuthStateChanged(auth, async (user) => {
+  if (!user) {
+    me = null;
+    $("login").style.display = "flex";
+    $("app").style.display = "none";
+    if (unsubChats) unsubChats();
+    if (unsubMsgs) unsubMsgs();
+    return;
+  }
+  me = { uid: user.uid, name: user.displayName || user.email, email: user.email, photo: user.photoURL || "" };
+  await setDoc(doc(db, "users", me.uid), me, { merge: true });
+  $("myName").textContent = me.name;
+  $("myPhoto").src = me.photo;
+  $("login").style.display = "none";
+  $("app").style.display = "flex";
+  loadChats();
+});
+
+// ---------- Chat list ----------
+function loadChats() {
+  if (unsubChats) unsubChats();
+  const q = query(collection(db, "chats"), where("members", "array-contains", me.uid));
+  unsubChats = onSnapshot(q, (snap) => {
+    const list = $("list");
+    list.innerHTML = "";
+    snap.forEach((d) => {
+      const c = d.data();
+      const div = document.createElement("div");
+      div.className = "item" + (currentChat && currentChat.id === d.id ? " on" : "");
+      const title = c.type === "group" ? c.name : (c.names ? c.names[c.members.find((m) => m !== me.uid)] || "Chat" : "Chat");
+      div.innerHTML = "<b></b><small></small>";
+      div.querySelector("b").textContent = title;
+      div.querySelector("small").textContent = c.type === "group" ? "Group" : "Personal";
+      div.onclick = () => openChat(d.id, c, title);
+      list.appendChild(div);
+    });
+  });
+}
+
+// ---------- New personal chat (by email) ----------
+$("newPersonal").onclick = async () => {
+  const email = prompt("Enter the email of the person you want to chat with (or type bot for the Gemini bot):");
+  if (!email) return;
+  if (email.trim().toLowerCase() === "bot") {
+    const id = "bot_" + me.uid;
+    await setDoc(doc(db, "chats", id), {
+      type: "personal", members: [me.uid], names: { [me.uid]: me.name, [BOT_ID]: BOT_NAME },
+      botOn: true, botChat: true, createdAt: serverTimestamp()
+    }, { merge: true });
+    return;
+  }
+  const snap = await getDocs(query(collection(db, "users"), where("email", "==", email.trim().toLowerCase())));
+  if (snap.empty) { alert("No user with that email has signed in yet."); return; }
+  const other = snap.docs[0].data();
+  const id = [me.uid, other.uid].sort().join("_");
+  await setDoc(doc(db, "chats", id), {
+    type: "personal", members: [me.uid, other.uid],
+    names: { [me.uid]: me.name, [other.uid]: other.name },
+    botOn: false, createdAt: serverTimestamp()
+  }, { merge: true });
+};
+
+// ---------- New group ----------
+$("newGroup").onclick = async () => {
+  const name = prompt("Group name:");
+  if (!name) return;
+  const emails = prompt("Member emails, separated by commas:") || "";
+  const members = [me.uid];
+  for (const e of emails.split(",").map((x) => x.trim().toLowerCase()).filter(Boolean)) {
+    const s = await getDocs(query(collection(db, "users"), where("email", "==", e)));
+    if (!s.empty) members.push(s.docs[0].data().uid);
+  }
+  await addDoc(collection(db, "chats"), {
+    type: "group", name, members: [...new Set(members)], admin: me.uid,
+    botOn: true, createdAt: serverTimestamp()
+  });
+};
+
+// ---------- Open a chat ----------
+function openChat(id, data, title) {
+  currentChat = { id, ...data };
+  $("chatTitle").textContent = title;
+  $("app").classList.add("chat");
+  if (unsubMsgs) unsubMsgs();
+  const q = query(collection(db, "chats", id, "messages"), orderBy("createdAt"));
+  unsubMsgs = onSnapshot(q, (snap) => {
+    const box = $("msgs");
+    box.innerHTML = "";
+    snap.forEach((d) => {
+      const m = d.data();
+      const div = document.createElement("div");
+      div.className = "m" + (m.uid === me.uid ? " me" : "") + (m.uid === BOT_ID ? " bot" : "");
+      const who = document.createElement("b");
+      who.textContent = m.uid === me.uid ? "You" : m.name;
+      const body = document.createElement("span");
+      body.textContent = m.text;
+      const t = document.createElement("time");
+      t.textContent = m.createdAt ? m.createdAt.toDate().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+      div.append(who, body, t);
+      box.appendChild(div);
+    });
+    box.scrollTop = box.scrollHeight;
+  });
+}
+$("backBtn").onclick = () => $("app").classList.remove("chat");
+
+// ---------- Bot on/off for the current chat ----------
+$("addBot").onclick = async () => {
+  if (!currentChat) return;
+  const next = !currentChat.botOn;
+  await updateDoc(doc(db, "chats", currentChat.id), { botOn: next });
+  currentChat.botOn = next;
+  alert("Bot is now " + (next ? "ON" : "OFF") + " in this chat.");
+};
+
+// ---------- Sending messages ----------
+const SPAM = [/https?:\/\/\S+\.(ru|xyz|top)\b/i, /free\s*money/i, /click\s*here\s*to\s*win/i];
+
+async function send() {
+  const text = $("txt").value.trim();
+  if (!text || !currentChat) return;
+  $("txt").value = "";
+  if (SPAM.some((r) => r.test(text))) { alert("Message blocked as spam."); return; }
+  const ref = collection(db, "chats", currentChat.id, "messages");
+  await addDoc(ref, { uid: me.uid, name: me.name, text, createdAt: serverTimestamp() });
+  if (currentChat.botOn || currentChat.botChat) askGemini(text);
+}
+$("sendBtn").onclick = send;
+$("txt").addEventListener("keydown", (e) => { if (e.key === "Enter") send(); });
+
+// ---------- Gemini bot ----------
+async function askGemini(userText) {
+  try {
+    const isGroup = currentChat.type === "group";
+    const prompt = (isGroup ? "You are a helpful bot managing a group chat. Keep replies short. " : "You are a helpful chat assistant. Keep replies short. ") + "User says: " + userText;
+    const res = await fetch("https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=" + GEMINI_API_KEY, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] })
+    });
+    const data = await res.json();
+    const reply = data.candidates?.[0]?.content?.parts?.[0]?.text || "Sorry, I could not answer that.";
+    await addDoc(collection(db, "chats", currentChat.id, "messages"), {
+      uid: BOT_ID, name: BOT_NAME, text: reply, createdAt: serverTimestamp()
+    });
+  } catch (e) {
+    console.error(e);
+  }
+}
+</script>
+</body>
+</html>
